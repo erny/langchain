@@ -3336,25 +3336,40 @@ def _url_to_size(image_source: str) -> Optional[tuple[int, int]]:
         max_size = 50 * 1024 * 1024  # 50 MB
 
         try:
-            response = _get_ssrf_safe_client().get(image_source, timeout=timeout)
-            response.raise_for_status()
+            # Stream the body and enforce a hard cap as bytes arrive, so an
+            # oversized response is aborted before it is fully buffered. Set
+            # `Accept-Encoding: identity` to prevent automatic gzip/brotli
+            # decompression, which would let a small compressed payload expand
+            # past `max_size` in memory before any check fires.
+            with _get_ssrf_safe_client().stream(
+                "GET",
+                image_source,
+                timeout=timeout,
+                headers={"Accept-Encoding": "identity"},
+            ) as response:
+                response.raise_for_status()
 
-            # Check response size before loading into memory
-            content_length = response.headers.get("content-length")
-            if content_length and int(content_length) > max_size:
-                logger.warning(
-                    "Image URL exceeds maximum size limit of %d bytes", max_size
-                )
-                return None
+                # Reject up front if the server declares a too-large body.
+                content_length = response.headers.get("content-length")
+                if content_length and int(content_length) > max_size:
+                    logger.warning(
+                        "Image URL exceeds maximum size limit of %d bytes",
+                        max_size,
+                    )
+                    return None
 
-            # Also check actual content size
-            if len(response.content) > max_size:
-                logger.warning(
-                    "Image URL exceeds maximum size limit of %d bytes", max_size
-                )
-                return None
+                # Buffer chunks under the hard cap; abort as soon as exceeded.
+                buf = bytearray()
+                for chunk in response.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_size:
+                        logger.warning(
+                            "Image URL exceeds maximum size limit of %d bytes",
+                            max_size,
+                        )
+                        return None
 
-            with Image.open(BytesIO(response.content)) as img:
+            with Image.open(BytesIO(bytes(buf))) as img:
                 width, height = img.size
             return width, height
         except httpx.TimeoutException:
